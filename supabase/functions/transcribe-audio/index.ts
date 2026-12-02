@@ -118,8 +118,25 @@ Deno.serve(async (req) => {
     }
     if (!audio) return json({ error: "Audio not found" }, 404);
 
-    // Uploaders may process their own uploads. Reprocessing someone else's
-    // audio requires the explicit audio.reprocess permission.
+    // Resolve the row through the caller's RLS context as well as the
+    // service-role lookup. This proves the caller can actually access it.
+    const { data: visibleAudio, error: visibilityError } = await userClient
+      .from("audios")
+      .select("id")
+      .eq("id", audioId)
+      .maybeSingle();
+    if (visibilityError) {
+      console.error("transcribe-audio: RLS visibility check failed", {
+        audio_id: audioId,
+        code: visibilityError.code,
+        message: visibilityError.message,
+      });
+      throw new Error("Unable to verify audio access");
+    }
+    if (!visibleAudio) return json({ error: "Forbidden" }, 403);
+
+    // Uploaders may process their own uploads. Reprocessing another user's
+    // accessible audio requires the explicit audio.reprocess permission.
     const isOwner = audio.uploaded_by === userId;
     const { data: canReprocess, error: permissionError } = await userClient.rpc(
       "has_permission",
@@ -134,7 +151,6 @@ Deno.serve(async (req) => {
       throw new Error("Unable to verify audio processing permission");
     }
     if (!isOwner && !canReprocess) return json({ error: "Forbidden" }, 403);
-
     if (!isAllowedAudioPath(audio.storage_path, userId) && !canReprocess) {
       return json({ error: "Forbidden" }, 403);
     }
