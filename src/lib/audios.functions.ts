@@ -109,11 +109,7 @@ export const registerAudio = createServerFn({ method: "POST" })
       throw new Error(error.message);
     }
 
-    // processing_jobs / audit_logs block INSERT via RLS — use the admin client.
-    const { error: jobErr } = await supabaseAdmin.from("processing_jobs").insert({
-      audio_id: row.id, job_type: "transcribe", status: "pending",
-    });
-    if (jobErr) console.error("processing_jobs insert failed", jobErr.message);
+    // The Edge Function creates and owns the processing job lifecycle.
 
     const { error: auditErr } = await supabaseAdmin.from("audit_logs").insert({
       actor_id: userId, entity: "audios", entity_id: row.id, action: "upload",
