@@ -373,8 +373,6 @@ export const reprocessAudio = createServerFn({ method: "POST" })
       if (!canReprocess && !canEdit) throw new Error("Você não tem permissão para reprocessar este áudio.");
     }
 
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-
     // The Edge Function owns job creation and status transitions. It derives
     // the signed R2 URL from the validated database row, not caller input.
     const { error: transcriptionError } = await context.supabase.functions.invoke(
