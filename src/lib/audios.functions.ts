@@ -2,7 +2,6 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { getSignedDownloadUrl, getSignedUploadUrl } from "@/lib/r2/storage.server";
-import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { recordSystemError, errorMessage } from "@/lib/system-error-logs.functions";
 
 /** Issues a short-lived R2 upload URL after validating audio upload permission. */
@@ -166,7 +165,16 @@ export const failStaleTranscriptions = createServerFn({ method: "POST" })
   .inputValidator((d: { audio_id?: string | null }) =>
     z.object({ audio_id: z.string().uuid().nullable().optional() }).parse(d ?? {}),
   )
-  .handler(async ({ data }) => {
+  .handler(async ({ context, data }) => {
+    const { data: canReprocess, error: permissionError } = await context.supabase.rpc(
+      "has_permission",
+      { _user_id: context.userId, _permission: "audio.reprocess" },
+    );
+    if (permissionError) throw new Error(permissionError.message);
+    if (!canReprocess) {
+      throw new Error("Você não tem permissão para executar a recuperação de transcrições.");
+    }
+
     const STALE_MINUTES = 15;
     const cutoff = new Date(Date.now() - STALE_MINUTES * 60 * 1000).toISOString();
     const message =
