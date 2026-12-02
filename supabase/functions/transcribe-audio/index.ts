@@ -157,7 +157,33 @@ Deno.serve(async (req) => {
       { expiresIn: SIGNED_URL_TTL_SECONDS },
     );
 
-    // Create a processing job after all identity and resource authorization checks.
+    // Reject duplicate in-flight jobs. This keeps direct repeated invocations from
+    // triggering concurrent Deepgram requests for the same audio.
+    const { data: runningJobs, error: runningJobsError } = await supabaseAdmin
+      .from("processing_jobs")
+      .select("id")
+      .eq("audio_id", audioId)
+      .eq("job_type", "transcribe")
+      .eq("status", "running")
+      .limit(1);
+    if (runningJobsError) throw new Error(`Unable to check active processing jobs: ${runningJobsError.message}`);
+    if (runningJobs?.length) return json({ error: "Audio is already being transcribed" }, 409);
+
+    // Close only stale jobs. Pending jobs must not be marked done before execution.
+    const staleCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const { error: staleJobError } = await supabaseAdmin
+      .from("processing_jobs")
+      .update({
+        status: "error",
+        error_message: "Execução anterior interrompida.",
+        finished_at: new Date().toISOString(),
+      })
+      .eq("audio_id", audioId)
+      .eq("job_type", "transcribe")
+      .eq("status", "running")
+      .lt("started_at", staleCutoff);
+    if (staleJobError) throw new Error(`Unable to close stale processing job: ${staleJobError.message}`);
+
     const { data: insertedJob, error: jobInsertError } = await supabaseAdmin
       .from("processing_jobs")
       .insert({
