@@ -1,16 +1,18 @@
-// Edge function: transcribes audio from R2 using Deepgram Nova-3.
-// Triggered after upload from src/lib/audios.functions.ts -> registerAudio
+// Edge function: validates the caller, resolves the authorized R2 object,
+// and transcribes it using Deepgram Nova-3.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import { S3Client, GetObjectCommand } from "npm:@aws-sdk/client-s3@3";
+import { getSignedUrl } from "npm:@aws-sdk/s3-request-presigner@3";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
 interface Body {
   audio_id: string;
-  audio_url: string;
 }
 
 interface Segment {
@@ -22,81 +24,163 @@ interface Segment {
 
 const TRANSCRIPTION_MODEL = "nova-3";
 const PROVIDER_LABEL = "deepgram:nova-3";
+const SIGNED_URL_TTL_SECONDS = 15 * 60;
+const MAX_BODY_BYTES = 16 * 1024;
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function requiredEnv(name: string): string {
+  const value = Deno.env.get(name);
+  if (!value) throw new Error(`Missing environment variable: ${name}`);
+  return value;
+}
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function isAllowedAudioPath(path: string, userId: string): boolean {
+  return path.startsWith(`originals/${userId}/`) &&
+    !path.split("/").some((part) => part === "." || part === "..");
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+  if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
-  let currentAudioId: string | null = null;
+  let audioId: string | null = null;
+  let supabaseAdmin: ReturnType<typeof createClient> | null = null;
+  let jobId: string | null = null;
 
   try {
-    const { audio_id, audio_url } = (await req.json()) as Body;
-    if (!audio_id) return json({ error: "audio_id required" }, 400);
-    if (!audio_url) return json({ error: "audio_url required" }, 400);
-    currentAudioId = audio_id;
-
-    const signedUrl = new URL(audio_url);
-    if (
-      signedUrl.protocol !== "https:" ||
-      !signedUrl.hostname.endsWith(".r2.cloudflarestorage.com")
-    ) {
-      throw new Error("Invalid R2 audio URL");
+    const authorization = req.headers.get("authorization");
+    if (!authorization?.startsWith("Bearer ")) {
+      return json({ error: "Unauthorized" }, 401);
     }
 
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
+    const token = authorization.slice("Bearer ".length).trim();
+    if (!token) return json({ error: "Unauthorized" }, 401);
 
-    const { data: audio, error: aErr } = await supabase
-      .from("audios")
-      .select("id, storage_path, mime_type")
-      .eq("id", audio_id)
-      .maybeSingle();
-
-    if (aErr) {
-      console.error("transcribe-audio: failed to look up audio", {
-        audio_id,
-        code: aErr.code ?? null,
-        details: aErr.details ?? null,
-        hint: aErr.hint ?? null,
-        message: aErr.message,
-      });
-      throw new Error(`Falha ao consultar o áudio no Supabase: ${aErr.message}`);
+    const supabaseUrl = requiredEnv("SUPABASE_URL");
+    const publishableKey = Deno.env.get("SUPABASE_PUBLISHABLE_KEY") ??
+      Deno.env.get("SUPABASE_ANON_KEY");
+    if (!publishableKey) {
+      throw new Error("Missing SUPABASE_PUBLISHABLE_KEY (or SUPABASE_ANON_KEY)");
     }
 
-    if (!audio) {
-      console.error("transcribe-audio: audio row not found", { audio_id });
-      throw new Error(`Áudio ${audio_id} não foi encontrado no banco de dados.`);
+    // Validate the caller's JWT with Supabase Auth before using service-role access.
+    const userClient = createClient(supabaseUrl, publishableKey, {
+      global: { headers: { Authorization: `Bearer ${token}` } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { data: userData, error: userError } = await userClient.auth.getUser(token);
+    if (userError || !userData.user) return json({ error: "Unauthorized" }, 401);
+    const userId = userData.user.id;
+
+    const bodyText = await req.text();
+    if (new TextEncoder().encode(bodyText).byteLength > MAX_BODY_BYTES) {
+      return json({ error: "Request body too large" }, 413);
     }
 
-    // Mark job running (close orphan jobs from previous interrupted runs first)
-    await supabase.from("processing_jobs").update({
-      status: "error",
-      error_message: "Execução anterior interrompida.",
-      finished_at: new Date().toISOString(),
-    }).eq("audio_id", audio_id).eq("status", "running");
+    let body: Body;
+    try {
+      body = JSON.parse(bodyText) as Body;
+    } catch {
+      return json({ error: "Invalid JSON body" }, 400);
+    }
+    if (!isUuid(body?.audio_id)) return json({ error: "Valid audio_id required" }, 400);
+    audioId = body.audio_id;
 
-    await supabase.from("audios")
-      .update({ status: "transcribing", error_message: null })
-      .eq("id", audio_id);
-
-    await supabase.from("processing_jobs").update({
-      status: "done",
-      finished_at: new Date().toISOString(),
-    }).eq("audio_id", audio_id).eq("status", "pending");
-
-    await supabase.from("processing_jobs").insert({
-      audio_id,
-      job_type: "transcribe",
-      status: "running",
-      started_at: new Date().toISOString(),
+    const serviceRoleKey = requiredEnv("SUPABASE_SERVICE_ROLE_KEY");
+    supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
     });
 
-    const apiKey = Deno.env.get("DEEPGRAM_API_KEY");
-    if (!apiKey) throw new Error("DEEPGRAM_API_KEY missing");
+    const { data: audio, error: audioError } = await supabaseAdmin
+      .from("audios")
+      .select("id, storage_path, mime_type, uploaded_by, status")
+      .eq("id", audioId)
+      .maybeSingle();
 
-    // Deepgram fetches the signed R2 URL directly. This avoids loading large
-    // originals into the Edge Function memory.
+    if (audioError) {
+      console.error("transcribe-audio: audio lookup failed", {
+        audio_id: audioId,
+        code: audioError.code,
+        message: audioError.message,
+      });
+      throw new Error("Unable to load audio record");
+    }
+    if (!audio) return json({ error: "Audio not found" }, 404);
+
+    // Uploaders may process their own uploads. Reprocessing someone else's
+    // audio requires the explicit audio.reprocess permission.
+    const isOwner = audio.uploaded_by === userId;
+    const { data: canReprocess, error: permissionError } = await userClient.rpc(
+      "has_permission",
+      { _user_id: userId, _permission: "audio.reprocess" },
+    );
+    if (permissionError) {
+      console.error("transcribe-audio: permission lookup failed", {
+        audio_id: audioId,
+        code: permissionError.code,
+        message: permissionError.message,
+      });
+      throw new Error("Unable to verify audio processing permission");
+    }
+    if (!isOwner && !canReprocess) return json({ error: "Forbidden" }, 403);
+
+    if (!isAllowedAudioPath(audio.storage_path, userId) && !canReprocess) {
+      return json({ error: "Forbidden" }, 403);
+    }
+    if (audio.status === "archived") return json({ error: "Archived audio cannot be transcribed" }, 409);
+
+    // Build the R2 URL exclusively from the bucket/key configured on the server.
+    // No URL is accepted from the request body.
+    const accountId = requiredEnv("R2_ACCOUNT_ID");
+    const accessKeyId = requiredEnv("R2_ACCESS_KEY_ID");
+    const secretAccessKey = requiredEnv("R2_SECRET_ACCESS_KEY");
+    const bucketName = requiredEnv("R2_BUCKET_NAME");
+    const r2Client = new S3Client({
+      region: "auto",
+      endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+      credentials: { accessKeyId, secretAccessKey },
+    });
+    const audioUrl = await getSignedUrl(
+      r2Client,
+      new GetObjectCommand({ Bucket: bucketName, Key: audio.storage_path }),
+      { expiresIn: SIGNED_URL_TTL_SECONDS },
+    );
+
+    // Create a processing job after all identity and resource authorization checks.
+    const { data: insertedJob, error: jobInsertError } = await supabaseAdmin
+      .from("processing_jobs")
+      .insert({
+        audio_id: audioId,
+        job_type: "transcribe",
+        status: "running",
+        attempts: 1,
+        started_at: new Date().toISOString(),
+      })
+      .select("id")
+      .single();
+    if (jobInsertError || !insertedJob) {
+      throw new Error(jobInsertError?.message ?? "Unable to create processing job");
+    }
+    jobId = insertedJob.id;
+
+    const { error: statusError } = await supabaseAdmin
+      .from("audios")
+      .update({ status: "transcribing", error_message: null })
+      .eq("id", audioId);
+    if (statusError) throw new Error(`Unable to mark audio as transcribing: ${statusError.message}`);
+
+    const apiKey = requiredEnv("DEEPGRAM_API_KEY");
     const params = new URLSearchParams({
       model: TRANSCRIPTION_MODEL,
       language: "pt-BR",
@@ -107,227 +191,212 @@ Deno.serve(async (req) => {
       diarize_model: "latest",
     });
 
-    console.log(`Transcribing ${audio_id} with Deepgram Nova-3 (${audio.mime_type ?? "unknown mime"})`);
+    console.log(`Transcribing authorized audio ${audioId} with Deepgram Nova-3`);
 
-    let resp: Response;
+    let response: Response;
     try {
-      resp = await fetch(`https://api.deepgram.com/v1/listen?${params.toString()}`, {
+      response = await fetch(`https://api.deepgram.com/v1/listen?${params.toString()}`, {
         method: "POST",
         headers: {
-          "Authorization": `Token ${apiKey}`,
+          Authorization: `Token ${apiKey}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ url: audio_url }),
+        body: JSON.stringify({ url: audioUrl }),
         signal: AbortSignal.timeout(4 * 60 * 1000),
       });
-    } catch (e) {
-      const aborted = e instanceof DOMException && e.name === "TimeoutError";
-      throw new Error(
-        aborted
-          ? "A transcrição excedeu o tempo limite de 4 minutos. Tente novamente ou envie um arquivo menor."
-          : `Falha de rede ao chamar o Deepgram: ${e instanceof Error ? e.message : String(e)}`,
-      );
+    } catch (error) {
+      const timeout = error instanceof DOMException && error.name === "TimeoutError";
+      throw new Error(timeout
+        ? "Transcription exceeded the 4-minute timeout"
+        : `Network failure calling Deepgram: ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    if (!resp.ok) {
-      const t = await resp.text();
-      if (resp.status === 401) throw new Error("Chave da API do Deepgram inválida ou não autorizada.");
-      if (resp.status === 402) throw new Error("Créditos do Deepgram esgotados.");
-      if (resp.status === 429) throw new Error("Limite de uso do Deepgram atingido. Tente novamente em alguns minutos.");
-      throw new Error(`Deepgram ${resp.status}: ${t.slice(0, 500)}`);
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 500);
+      if (response.status === 401) throw new Error("Deepgram API key is invalid or unauthorized");
+      if (response.status === 402) throw new Error("Deepgram credits exhausted");
+      if (response.status === 429) throw new Error("Deepgram rate limit reached");
+      throw new Error(`Deepgram ${response.status}: ${detail}`);
     }
 
-    const dg = await resp.json();
-    console.log("Deepgram response keys:", Object.keys(dg));
-
+    const dg = await response.json();
     const alternative = dg?.results?.channels?.[0]?.alternatives?.[0];
     const paragraphGroups = alternative?.paragraphs?.paragraphs;
-    const rawUtterances = dg?.results?.utterances;
+    const utterances = dg?.results?.utterances;
 
-    // Keep the provider output as RAW. No heuristic grouping or rewriting happens here.
-    // Display-friendly grouping belongs to the presentation layer and must never overwrite RAW.
     const paragraphSentenceSegments: Segment[] = Array.isArray(paragraphGroups)
       ? paragraphGroups.flatMap((paragraph: {
           sentences?: Array<{ start: number; end: number; text: string }>;
-        }) =>
-          Array.isArray(paragraph.sentences)
-            ? paragraph.sentences.map((sentence) => ({
-                start: Number(sentence.start),
-                end: Number(sentence.end),
-                text: String(sentence.text ?? "").trim(),
-              }))
-            : [],
-        ).filter(
-          (s: Segment) =>
-            s.text.length > 0 &&
-            Number.isFinite(s.start) &&
-            Number.isFinite(s.end) &&
-            s.end > s.start,
-        )
+        }) => Array.isArray(paragraph.sentences)
+          ? paragraph.sentences.map((sentence) => ({
+              start: Number(sentence.start),
+              end: Number(sentence.end),
+              text: String(sentence.text ?? "").trim(),
+            }))
+          : []).filter((segment: Segment) =>
+            segment.text.length > 0 &&
+            Number.isFinite(segment.start) &&
+            Number.isFinite(segment.end) &&
+            segment.end > segment.start)
       : [];
 
-    const utteranceSegments: Segment[] = Array.isArray(rawUtterances)
-      ? rawUtterances.map((u: {
+    const utteranceSegments: Segment[] = Array.isArray(utterances)
+      ? utterances.map((utterance: {
           start: number;
           end: number;
           transcript: string;
           speaker?: number;
         }) => ({
-          start: Number(u.start),
-          end: Number(u.end),
-          text: String(u.transcript ?? "").trim(),
-          ...(u.speaker !== undefined ? { speaker: Number(u.speaker) } : {}),
-        })).filter(
-          (s: Segment) =>
-            s.text.length > 0 &&
-            Number.isFinite(s.start) &&
-            Number.isFinite(s.end) &&
-            s.end > s.start,
-        )
+          start: Number(utterance.start),
+          end: Number(utterance.end),
+          text: String(utterance.transcript ?? "").trim(),
+          ...(utterance.speaker !== undefined ? { speaker: Number(utterance.speaker) } : {}),
+        })).filter((segment: Segment) =>
+          segment.text.length > 0 &&
+          Number.isFinite(segment.start) &&
+          Number.isFinite(segment.end) &&
+          segment.end > segment.start)
       : [];
 
-    // Utterances are preferred because they are a direct provider-level
-    // timestamped representation. Paragraph sentences are only a fallback.
     const rawSegments = utteranceSegments.length > 0
       ? utteranceSegments
       : paragraphSentenceSegments;
+    const text = String(alternative?.transcript ?? "").trim() ||
+      rawSegments.map((segment) => segment.text).join(" ").trim();
 
-    const fallbackText = String(alternative?.transcript ?? "").trim();
-    const text = fallbackText || rawSegments.map((s) => s.text).join(" ").trim();
+    if (!text) throw new Error("Deepgram returned empty transcription text");
 
-    if (!text) {
-      throw new Error("Transcription returned empty text");
-    }
+    const language = dg?.results?.channels?.[0]?.detected_language ??
+      alternative?.language ?? "pt-BR";
+    const duration = dg?.metadata?.duration ??
+      alternative?.duration ?? audio.duration_seconds ?? null;
 
-    const language =
-      dg?.results?.channels?.[0]?.detected_language ??
-      dg?.results?.channels?.[0]?.alternatives?.[0]?.language ??
-      "pt-BR";
-
-    const duration =
-      dg?.metadata?.duration ??
-      dg?.results?.channels?.[0]?.alternatives?.[0]?.duration ??
-      null;
-
-    const { data: existing } = await supabase
+    const { data: existing, error: existingError } = await supabaseAdmin
       .from("audio_transcriptions")
       .select("id")
-      .eq("audio_id", audio_id)
+      .eq("audio_id", audioId)
       .maybeSingle();
+    if (existingError) throw new Error(`Unable to load existing transcription: ${existingError.message}`);
 
     const rawProviderResponse = {
       model: TRANSCRIPTION_MODEL,
       provider: PROVIDER_LABEL,
       metadata: dg?.metadata ?? null,
       raw_alternative: alternative ?? null,
-      utterances: rawUtterances ?? null,
+      utterances: utterances ?? null,
     };
 
     let transcriptionId: string;
-
     if (existing) {
-      transcriptionId = existing.id;
-      await supabase.from("audio_transcriptions").update({
-        raw_text: text,
-        raw_segments: rawSegments as never,
-        raw_provider_response: rawProviderResponse as never,
-        normalized_text: null,
-        normalized_segments: null,
-        normalization_status: "not_started",
-        // Legacy compatibility fields now mirror RAW until a normalized/reviewed
-        // representation exists. The UI should prefer normalized_* when present.
-        text,
-        segments: rawSegments as never,
-        language,
-        provider: PROVIDER_LABEL,
-        review_status: "unreviewed",
-      }).eq("id", existing.id);
-    } else {
-      const { data: inserted, error: insertError } = await supabase
+      const { error: updateError } = await supabaseAdmin
         .from("audio_transcriptions")
-        .insert({
-          audio_id,
+        .update({
           raw_text: text,
-          raw_segments: rawSegments as never,
-          raw_provider_response: rawProviderResponse as never,
+          raw_segments: rawSegments,
+          raw_provider_response: rawProviderResponse,
           normalized_text: null,
           normalized_segments: null,
           normalization_status: "not_started",
           text,
-          segments: rawSegments as never,
+          segments: rawSegments,
+          language,
+          provider: PROVIDER_LABEL,
+          review_status: "unreviewed",
+          reviewed_by: null,
+          reviewed_at: null,
+        })
+        .eq("id", existing.id);
+      if (updateError) throw new Error(`Unable to save RAW transcription: ${updateError.message}`);
+      transcriptionId = existing.id;
+    } else {
+      const { data: inserted, error: insertError } = await supabaseAdmin
+        .from("audio_transcriptions")
+        .insert({
+          audio_id: audioId,
+          raw_text: text,
+          raw_segments: rawSegments,
+          raw_provider_response: rawProviderResponse,
+          normalized_text: null,
+          normalized_segments: null,
+          normalization_status: "not_started",
+          text,
+          segments: rawSegments,
           language,
           provider: PROVIDER_LABEL,
         })
         .select("id")
         .single();
       if (insertError || !inserted) {
-        throw new Error(insertError?.message ?? "Failed to create transcription");
+        throw new Error(insertError?.message ?? "Unable to create transcription");
       }
       transcriptionId = inserted.id;
     }
 
-    const { error: runError } = await supabase
+    const { error: runError } = await supabaseAdmin
       .from("audio_transcription_runs")
       .insert({
-        audio_id,
+        audio_id: audioId,
         transcription_id: transcriptionId,
         provider: PROVIDER_LABEL,
         model: TRANSCRIPTION_MODEL,
         language,
         raw_text: text,
-        raw_segments: rawSegments as never,
-        raw_provider_response: rawProviderResponse as never,
+        raw_segments: rawSegments,
+        raw_provider_response: rawProviderResponse,
       });
-    if (runError) throw new Error(runError.message);
+    if (runError) throw new Error(`Unable to save transcription run: ${runError.message}`);
 
-    await supabase.from("audios")
-      .update({ status: "ready", error_message: null })
-      .eq("id", audio_id);
+    const { error: readyError } = await supabaseAdmin
+      .from("audios")
+      .update({
+        status: "ready",
+        error_message: null,
+        ...(duration !== null && Number.isFinite(Number(duration))
+          ? { duration_seconds: Math.max(0, Math.round(Number(duration))) }
+          : {}),
+      })
+      .eq("id", audioId);
+    if (readyError) throw new Error(`Unable to mark audio as ready: ${readyError.message}`);
 
-    await supabase.from("processing_jobs").update({
-      status: "done",
-      finished_at: new Date().toISOString(),
-      result: {
-        segments_count: rawSegments.length,
-        duration,
-        language,
-        provider: PROVIDER_LABEL,
-      } as never,
-    }).eq("audio_id", audio_id).eq("status", "running");
+    const { error: finishJobError } = await supabaseAdmin
+      .from("processing_jobs")
+      .update({
+        status: "done",
+        finished_at: new Date().toISOString(),
+        result: {
+          segments_count: rawSegments.length,
+          duration,
+          language,
+          provider: PROVIDER_LABEL,
+        },
+      })
+      .eq("id", jobId);
+    if (finishJobError) throw new Error(`Unable to finish processing job: ${finishJobError.message}`);
 
     return json({ ok: true, segments: rawSegments.length, language });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    console.error("transcribe-audio error", msg);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("transcribe-audio error", message);
 
-    if (currentAudioId) {
+    if (supabaseAdmin && audioId) {
       try {
-        const supabase = createClient(
-          Deno.env.get("SUPABASE_URL")!,
-          Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-        );
-
-        await supabase.from("audios")
-          .update({ status: "error", error_message: msg })
-          .eq("id", currentAudioId);
-
-        await supabase.from("processing_jobs").update({
-          status: "error",
-          finished_at: new Date().toISOString(),
-          error_message: msg,
-        }).eq("audio_id", currentAudioId).eq("status", "running");
-      } catch (inner) {
-        console.error("failed to record transcription error", inner);
+        await supabaseAdmin.from("audios")
+          .update({ status: "error", error_message: message })
+          .eq("id", audioId);
+        if (jobId) {
+          await supabaseAdmin.from("processing_jobs")
+            .update({
+              status: "error",
+              finished_at: new Date().toISOString(),
+              error_message: message,
+            })
+            .eq("id", jobId);
+        }
+      } catch (recordError) {
+        console.error("Failed to persist transcription error", recordError);
       }
     }
 
-    return json({ error: msg }, 500);
+    return json({ error: message }, 500);
   }
 });
-
-function json(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
-  });
-}
