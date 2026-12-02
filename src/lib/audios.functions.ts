@@ -181,28 +181,32 @@ export const failStaleTranscriptions = createServerFn({ method: "POST" })
       `A transcrição foi interrompida antes de terminar (sem resposta há mais de ${STALE_MINUTES} minutos). Tente transcrever novamente.`;
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-
-    let q = supabaseAdmin
+    let query = supabaseAdmin
       .from("audios")
       .select("id, updated_at")
       .eq("status", "transcribing")
       .lt("updated_at", cutoff);
-    if (data.audio_id) q = q.eq("id", data.audio_id);
+    if (data.audio_id) query = query.eq("id", data.audio_id);
 
-    const { data: stuck, error } = await q;
-    if (error) throw new Error(error.message);
+    const { data: stuck, error: fetchError } = await query;
+    if (fetchError) throw new Error(fetchError.message);
     if (!stuck?.length) return { failed: 0 };
 
-    const ids = stuck.map((a) => a.id);
-    await supabaseAdmin
+    const ids = stuck.map((audio) => audio.id);
+    const finishedAt = new Date().toISOString();
+
+    const { error: audioUpdateError } = await supabaseAdmin
       .from("audios")
       .update({ status: "error", error_message: message })
       .in("id", ids);
-    await supabaseAdmin
+    if (audioUpdateError) throw new Error(audioUpdateError.message);
+
+    const { error: jobsUpdateError } = await supabaseAdmin
       .from("processing_jobs")
-      .update({ status: "error", error_message: message, finished_at: new Date().toISOString() })
+      .update({ status: "error", error_message: message, finished_at: finishedAt })
       .in("audio_id", ids)
       .eq("status", "running");
+    if (jobsUpdateError) throw new Error(jobsUpdateError.message);
 
     return { failed: ids.length };
   });
