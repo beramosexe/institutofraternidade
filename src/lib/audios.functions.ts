@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { getSignedDownloadUrl, getSignedUploadUrl } from "@/lib/r2/storage.server";
+import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { recordSystemError, errorMessage } from "@/lib/system-error-logs.functions";
 
 /** Issues a short-lived R2 upload URL after validating audio upload permission. */
@@ -88,7 +89,6 @@ export const registerAudio = createServerFn({ method: "POST" })
     if (permErr) throw new Error(permErr.message);
     if (!canUpload) throw new Error("Você não tem permissão para enviar áudios.");
 
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: row, error } = await supabaseAdmin
       .from("audios")
       .insert({ ...data, uploaded_by: userId, status: "transcribing" })
@@ -122,27 +122,13 @@ export const registerAudio = createServerFn({ method: "POST" })
     });
     if (auditErr) console.error("audit_logs insert failed", auditErr.message);
 
-    // Generate a short-lived R2 URL so the Edge Function can fetch the uploaded object.
-    let audioUrl: string;
-    try {
-      audioUrl = await getSignedDownloadUrl(data.storage_path, 60 * 60);
-    } catch (error) {
-      await recordSystemError({
-        category: "r2",
-        event: "signed_download_url_failed",
-        message: errorMessage(error),
-        userId,
-        audioId: row.id,
-        metadata: { stage: "transcription_source", storagePath: data.storage_path },
-      });
-      throw error;
-    }
-
-    // Fire-and-forget edge function invocation.
+    // The Edge Function creates the signed R2 URL itself from the database
+    // storage_path after validating this user's JWT and audio permissions.
+    // Never send a client/server-generated URL as an authorization input.
     try {
       const { error: transcriptionError } = await supabase.functions.invoke(
         "transcribe-audio",
-        { body: { audio_id: row.id, audio_url: audioUrl } },
+        { body: { audio_id: row.id } },
       );
       if (transcriptionError) {
         await recordSystemError({
@@ -381,28 +367,11 @@ export const reprocessAudio = createServerFn({ method: "POST" })
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    // close any orphan job from a previous interrupted run
-    await supabaseAdmin.from("processing_jobs").update({
-      status: "error", error_message: "Substituído por novo reprocessamento.",
-      finished_at: new Date().toISOString(),
-    }).eq("audio_id", data.id).eq("status", "running");
-
-    await supabaseAdmin.from("audios").update({ status: "transcribing", error_message: null }).eq("id", data.id);
-    await supabaseAdmin.from("processing_jobs").insert({
-      audio_id: data.id, job_type: "transcribe", status: "pending",
-    });
-    await supabaseAdmin.from("audit_logs").insert({
-      actor_id: context.userId, entity: "audios", entity_id: data.id, action: "reprocess",
-    });
-
-    const audioUrl = await getSignedDownloadUrl(
-      audioRow.storage_path,
-      60 * 60,
-    );
-
+    // The Edge Function owns job creation and status transitions. It derives
+    // the signed R2 URL from the validated database row, not caller input.
     const { error: transcriptionError } = await context.supabase.functions.invoke(
       "transcribe-audio",
-      { body: { audio_id: data.id, audio_url: audioUrl } },
+      { body: { audio_id: data.id } },
     );
     if (transcriptionError) {
       console.error("transcribe-audio reprocess failed", transcriptionError);
