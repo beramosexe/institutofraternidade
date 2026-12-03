@@ -19,7 +19,7 @@ begin
     'canalizacao',
     'associates',
     'originals/test/private.mp3',
-    other_user_id,
+    null,
     'ready'
   );
 
