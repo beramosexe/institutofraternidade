@@ -8,17 +8,19 @@ revoke all privileges on table public.audio_transcription_runs from anon, authen
 grant select, insert, update, delete on table public.audio_transcription_runs to service_role;
 
 -- Anonymous callers do not need direct access to user authorization helpers.
-revoke execute on function public.can_access_audio(uuid, uuid) from anon;
-revoke execute on function public.has_permission(uuid, public.app_permission) from anon;
-revoke execute on function public.is_admin(uuid) from anon;
-revoke execute on function public.has_role_slug(uuid, text) from anon;
-revoke execute on function public.is_associate(uuid) from anon;
-revoke execute on function public.was_active_at(uuid, timestamptz) from anon;
+revoke execute on function public.can_access_audio(uuid, uuid) from public;
+revoke execute on function public.has_permission(uuid, public.app_permission) from public, anon;
+revoke execute on function public.is_admin(uuid) from public, anon;
+revoke execute on function public.has_role_slug(uuid, text) from public, anon;
+revoke execute on function public.is_associate(uuid) from public, anon;
+revoke execute on function public.was_active_at(uuid, timestamptz) from public, anon;
 
 -- Preserve authenticated execution required by existing RLS policies and
 -- internal helper calls. can_access_audio validates its user argument against
 -- auth.uid() before evaluating private-audio access.
-grant execute on function public.can_access_audio(uuid, uuid) to authenticated, service_role;
+-- The anonymous RLS policy on audio_transcriptions invokes this helper. Its
+-- implementation above limits anonymous calls to public READY audio only.
+grant execute on function public.can_access_audio(uuid, uuid) to anon, authenticated, service_role;
 grant execute on function public.has_permission(uuid, public.app_permission) to authenticated, service_role;
 grant execute on function public.is_admin(uuid) to authenticated, service_role;
 grant execute on function public.has_role_slug(uuid, text) to authenticated, service_role;
