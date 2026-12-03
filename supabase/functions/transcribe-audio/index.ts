@@ -212,6 +212,9 @@ Deno.serve(async (req) => {
       })
       .select("id")
       .single();
+    if (jobInsertError?.code === "23505") {
+      return json({ error: "Audio is already being transcribed" }, 409);
+    }
     if (jobInsertError || !insertedJob) {
       throw new Error(jobInsertError?.message ?? "Unable to create processing job");
     }
@@ -421,20 +424,24 @@ Deno.serve(async (req) => {
     const message = error instanceof Error ? error.message : String(error);
     console.error("transcribe-audio error", message);
 
-    if (supabaseAdmin && audioId) {
+    // Only mutate processing state after this invocation successfully claimed
+    // a job. Authorization/configuration failures before the claim must never
+    // change the audio record.
+    if (supabaseAdmin && audioId && jobId) {
       try {
-        await supabaseAdmin.from("audios")
+        const { error: audioFailureError } = await supabaseAdmin.from("audios")
           .update({ status: "error", error_message: message })
           .eq("id", audioId);
-        if (jobId) {
-          await supabaseAdmin.from("processing_jobs")
-            .update({
-              status: "error",
-              finished_at: new Date().toISOString(),
-              error_message: message,
-            })
-            .eq("id", jobId);
-        }
+        if (audioFailureError) throw audioFailureError;
+
+        const { error: jobFailureError } = await supabaseAdmin.from("processing_jobs")
+          .update({
+            status: "error",
+            finished_at: new Date().toISOString(),
+            error_message: message,
+          })
+          .eq("id", jobId);
+        if (jobFailureError) throw jobFailureError;
       } catch (recordError) {
         console.error("Failed to persist transcription error", recordError);
       }
