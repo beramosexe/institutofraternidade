@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { getSignedDownloadUrl, getSignedUploadUrl } from "@/lib/r2/storage.server";
 import { recordSystemError, errorMessage } from "@/lib/system-error-logs.functions";
 
@@ -88,7 +89,6 @@ export const registerAudio = createServerFn({ method: "POST" })
     if (permErr) throw new Error(permErr.message);
     if (!canUpload) throw new Error("Você não tem permissão para enviar áudios.");
 
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: row, error } = await supabaseAdmin
       .from("audios")
       .insert({ ...data, uploaded_by: userId, status: "transcribing" })
@@ -110,11 +110,7 @@ export const registerAudio = createServerFn({ method: "POST" })
       throw new Error(error.message);
     }
 
-    // processing_jobs / audit_logs block INSERT via RLS — use the admin client.
-    const { error: jobErr } = await supabaseAdmin.from("processing_jobs").insert({
-      audio_id: row.id, job_type: "transcribe", status: "pending",
-    });
-    if (jobErr) console.error("processing_jobs insert failed", jobErr.message);
+    // The Edge Function creates and owns the processing job lifecycle.
 
     const { error: auditErr } = await supabaseAdmin.from("audit_logs").insert({
       actor_id: userId, entity: "audios", entity_id: row.id, action: "upload",
@@ -122,27 +118,13 @@ export const registerAudio = createServerFn({ method: "POST" })
     });
     if (auditErr) console.error("audit_logs insert failed", auditErr.message);
 
-    // Generate a short-lived R2 URL so the Edge Function can fetch the uploaded object.
-    let audioUrl: string;
-    try {
-      audioUrl = await getSignedDownloadUrl(data.storage_path, 60 * 60);
-    } catch (error) {
-      await recordSystemError({
-        category: "r2",
-        event: "signed_download_url_failed",
-        message: errorMessage(error),
-        userId,
-        audioId: row.id,
-        metadata: { stage: "transcription_source", storagePath: data.storage_path },
-      });
-      throw error;
-    }
-
-    // Fire-and-forget edge function invocation.
+    // The Edge Function creates the signed R2 URL itself from the database
+    // storage_path after validating this user's JWT and audio permissions.
+    // Never send a client/server-generated URL as an authorization input.
     try {
       const { error: transcriptionError } = await supabase.functions.invoke(
         "transcribe-audio",
-        { body: { audio_id: row.id, audio_url: audioUrl } },
+        { body: { audio_id: row.id } },
       );
       if (transcriptionError) {
         await recordSystemError({
@@ -180,35 +162,48 @@ export const failStaleTranscriptions = createServerFn({ method: "POST" })
   .inputValidator((d: { audio_id?: string | null }) =>
     z.object({ audio_id: z.string().uuid().nullable().optional() }).parse(d ?? {}),
   )
-  .handler(async ({ data }) => {
+  .handler(async ({ context, data }) => {
+    const { data: canReprocess, error: permissionError } = await context.supabase.rpc(
+      "has_permission",
+      { _user_id: context.userId, _permission: "audio.reprocess" },
+    );
+    if (permissionError) throw new Error(permissionError.message);
+    if (!canReprocess) {
+      throw new Error("Você não tem permissão para executar a recuperação de transcrições.");
+    }
+
     const STALE_MINUTES = 15;
     const cutoff = new Date(Date.now() - STALE_MINUTES * 60 * 1000).toISOString();
     const message =
       `A transcrição foi interrompida antes de terminar (sem resposta há mais de ${STALE_MINUTES} minutos). Tente transcrever novamente.`;
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-
-    let q = supabaseAdmin
+    let query = supabaseAdmin
       .from("audios")
       .select("id, updated_at")
       .eq("status", "transcribing")
       .lt("updated_at", cutoff);
-    if (data.audio_id) q = q.eq("id", data.audio_id);
+    if (data.audio_id) query = query.eq("id", data.audio_id);
 
-    const { data: stuck, error } = await q;
-    if (error) throw new Error(error.message);
+    const { data: stuck, error: fetchError } = await query;
+    if (fetchError) throw new Error(fetchError.message);
     if (!stuck?.length) return { failed: 0 };
 
-    const ids = stuck.map((a) => a.id);
-    await supabaseAdmin
+    const ids = stuck.map((audio) => audio.id);
+    const finishedAt = new Date().toISOString();
+
+    const { error: audioUpdateError } = await supabaseAdmin
       .from("audios")
       .update({ status: "error", error_message: message })
       .in("id", ids);
-    await supabaseAdmin
+    if (audioUpdateError) throw new Error(audioUpdateError.message);
+
+    const { error: jobsUpdateError } = await supabaseAdmin
       .from("processing_jobs")
-      .update({ status: "error", error_message: message, finished_at: new Date().toISOString() })
+      .update({ status: "error", error_message: message, finished_at: finishedAt })
       .in("audio_id", ids)
       .eq("status", "running");
+    if (jobsUpdateError) throw new Error(jobsUpdateError.message);
 
     return { failed: ids.length };
   });
@@ -369,7 +364,7 @@ export const reprocessAudio = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     // Authorize before using the admin client (which bypasses RLS).
     const { data: audioRow } = await context.supabase
-      .from("audios").select("id, uploaded_by, storage_path").eq("id", data.id).maybeSingle();
+      .from("audios").select("id, uploaded_by").eq("id", data.id).maybeSingle();
     if (!audioRow) throw new Error("Áudio não encontrado ou sem acesso.");
     if (audioRow.uploaded_by !== context.userId) {
       const [{ data: canReprocess }, { data: canEdit }] = await Promise.all([
@@ -379,30 +374,11 @@ export const reprocessAudio = createServerFn({ method: "POST" })
       if (!canReprocess && !canEdit) throw new Error("Você não tem permissão para reprocessar este áudio.");
     }
 
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-
-    // close any orphan job from a previous interrupted run
-    await supabaseAdmin.from("processing_jobs").update({
-      status: "error", error_message: "Substituído por novo reprocessamento.",
-      finished_at: new Date().toISOString(),
-    }).eq("audio_id", data.id).eq("status", "running");
-
-    await supabaseAdmin.from("audios").update({ status: "transcribing", error_message: null }).eq("id", data.id);
-    await supabaseAdmin.from("processing_jobs").insert({
-      audio_id: data.id, job_type: "transcribe", status: "pending",
-    });
-    await supabaseAdmin.from("audit_logs").insert({
-      actor_id: context.userId, entity: "audios", entity_id: data.id, action: "reprocess",
-    });
-
-    const audioUrl = await getSignedDownloadUrl(
-      audioRow.storage_path,
-      60 * 60,
-    );
-
+    // The Edge Function owns job creation and status transitions. It derives
+    // the signed R2 URL from the validated database row, not caller input.
     const { error: transcriptionError } = await context.supabase.functions.invoke(
       "transcribe-audio",
-      { body: { audio_id: data.id, audio_url: audioUrl } },
+      { body: { audio_id: data.id } },
     );
     if (transcriptionError) {
       console.error("transcribe-audio reprocess failed", transcriptionError);
