@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { getSignedDownloadUrl, getSignedUploadUrl } from "@/lib/r2/storage.server";
 import { recordSystemError, errorMessage } from "@/lib/system-error-logs.functions";
 
@@ -363,7 +364,7 @@ export const reprocessAudio = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     // Authorize before using the admin client (which bypasses RLS).
     const { data: audioRow } = await context.supabase
-      .from("audios").select("id, uploaded_by, storage_path").eq("id", data.id).maybeSingle();
+      .from("audios").select("id, uploaded_by").eq("id", data.id).maybeSingle();
     if (!audioRow) throw new Error("Áudio não encontrado ou sem acesso.");
     if (audioRow.uploaded_by !== context.userId) {
       const [{ data: canReprocess }, { data: canEdit }] = await Promise.all([
